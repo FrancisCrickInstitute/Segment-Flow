@@ -9,5 +9,5 @@ dependencies:
   - pip:
     - "tensorflow[and-cuda]==2.19.1"
     - stardist==0.9.2
-    - numpy==1.26.4
+    - numpy>=2.1
     - aiod_utils[bioformats]==0.3.0

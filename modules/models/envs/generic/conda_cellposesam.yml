@@ -8,6 +8,6 @@ dependencies:
   - openjdk
   - pip
   - pip:
-    - numpy==1.26.4
+    - numpy>=2.1
     - cellpose>=4
     - aiod_utils[bioformats]==0.3.0
