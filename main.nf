@@ -170,7 +170,7 @@ workflow {
     def availableModels = modelScriptsDir.listFiles()
         .findAll { it.name.startsWith('run_') && it.name.endsWith('.py') }
         .collect { it.name.replaceAll(/^run_/, '').replaceAll(/\.py$/, '') }
-    assert availableModels.contains( params.model ), "Model ${params.model} not yet implemented! Available models: ${availableModels.join(', ')}"
+    assert availableModels.contains( params.model ) : "Model ${params.model} not yet implemented! Available models: ${availableModels.join(', ')}"
 
     // Download model checkpoint if it doesn't exist
     setupModel(
