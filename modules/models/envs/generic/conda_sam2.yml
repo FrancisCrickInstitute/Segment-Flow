@@ -1,17 +1,17 @@
 name: sam2_conda
 channels:
-  - pytorch
   - conda-forge
   - defaults
 dependencies:
   - python=3.11
   - pyyaml
-  - pytorch::pytorch>=2.3.1
-  - pytorch::torchvision>=0.18.1
   - openjdk
   - pip
   - pip:
     - numpy>=2.1
+    # MPS max-pooling on non-contiguous inputs, which SAM2's encoder uses, is wrong before 2.9
+    - torch>=2.9
+    - torchvision
     - scikit-image
     - git+https://github.com/facebookresearch/sam2.git
     - opencv-python
