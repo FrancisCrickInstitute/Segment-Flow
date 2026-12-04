@@ -4,9 +4,10 @@ channels:
 dependencies:
   - python=3.11
   - pyyaml
+  - openjdk
   - pip
   - pip:
     - torch==2.11.0
     - instanseg-torch==0.1.1
-    - numpy==1.26.4
-    - aiod_utils==0.3.0
+    - numpy>=2.1
+    - aiod_utils[bioformats]==0.3.0
