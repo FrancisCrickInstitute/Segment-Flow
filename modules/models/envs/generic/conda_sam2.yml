@@ -16,4 +16,4 @@ dependencies:
     - git+https://github.com/facebookresearch/sam2.git
     - opencv-python
     - requests
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0

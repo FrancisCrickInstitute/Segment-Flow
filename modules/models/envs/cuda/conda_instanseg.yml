@@ -11,4 +11,4 @@ dependencies:
     - torch==2.11.0+cu126
     - instanseg-torch==0.1.1
     - numpy>=2.1
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0

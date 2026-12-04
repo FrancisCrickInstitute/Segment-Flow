@@ -12,4 +12,4 @@ dependencies:
     # Every later 3.x caps numpy below 2.1, which bffile (aiod_utils[bioformats]) needs;
     # 3.0.9 predates numpy 2 so declares no cap. Masks can differ from 3.1.x.
     - cellpose==3.0.9
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0

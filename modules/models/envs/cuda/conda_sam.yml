@@ -17,4 +17,4 @@ dependencies:
     - scikit-image
     - git+https://github.com/FrancisCrickInstitute/segment-anything.git
     - opencv-python
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0
