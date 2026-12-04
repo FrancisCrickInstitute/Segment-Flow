@@ -153,7 +153,7 @@ process runModel {
     label 'gpu_process'
     conda "${moduleDir}/envs/${task.ext.condaDir}/conda_${params.model}.yml"
     // Symlink to where AIoD Napari plugin file watcher is looking
-    publishDir "$mask_output_dir"
+    publishDir path: { mask_output_dir }
 
     input:
     tuple val(img_path_key), val(meta), val(mask_fname), val(idxs), path(image_path)
@@ -203,7 +203,7 @@ process combineStacks {
     }
     // Give more base time if postprocessing
     time { postprocess ? 45.m * Math.pow(2, task.attempt) : 10.min * Math.pow(2, task.attempt) }
-    publishDir "$mask_output_dir", mode: 'copy'
+    publishDir path: { mask_output_dir }, mode: 'copy'
 
     input:
     tuple val(mask_fname), val(meta), val(model), val(mask_output_dir), path(masks, arity: '1..*')
@@ -216,7 +216,7 @@ process combineStacks {
     path("${mask_fname}_all.${output_format}")
 
     script:
-    def postprocess = postprocess ? "--postprocess" : ""
+    def postprocess_flag = postprocess ? "--postprocess" : ""
     overlap = params.overlap.replace(",", " ")
     // Same run-level preprocess config preprocessImage receives - combine_stacks.py
     // matches meta.prep_hash against it to recover this branch's own preprocessing
@@ -238,6 +238,6 @@ process combineStacks {
     --prep-hash "${meta.prep_hash ?: ""}" \
     --image-id "${meta.image_id}" \
     --param-hash "${param_hash}" \
-    ${postprocess}
+    ${postprocess_flag}
     """
 }
