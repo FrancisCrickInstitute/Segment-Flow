@@ -14,4 +14,4 @@ dependencies:
   - openjdk
   - pip
   - pip:
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0

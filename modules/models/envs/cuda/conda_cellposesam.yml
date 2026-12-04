@@ -12,4 +12,4 @@ dependencies:
     - torchvision==0.26.0+cu126
     - numpy>=2.1
     - cellpose>=4
-    - aiod_utils[bioformats]==0.3.0
+    - aiod_utils[bioformats]==0.4.0
