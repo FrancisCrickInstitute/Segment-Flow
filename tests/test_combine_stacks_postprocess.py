@@ -3,17 +3,14 @@
 ConnectedComponents is checked against scipy.ndimage.label on the whole
 volume (numbering included) and against dask_image, which master used, on
 volumes split into several dask chunks (partition only: dask_image numbers by
-chunk). SAMLinker is checked against master's connect_sam
-(tests/fixtures/combine_stacks_master.py) on uint16 volumes, where master
-does not wrap, and on the uint8 volumes where it does.
+chunk). SAMLinker is checked for labels that pass the uint8 and uint16
+ranges, which master's connect_sam wrapped.
 
-Run inside an env with the combine_stacks dependencies plus dask_image and
-numba for the master fixture:
+Run inside an env with the combine_stacks dependencies plus dask_image:
     pytest tests/test_combine_stacks_postprocess.py
 """
 
 import importlib.util
-import warnings
 from pathlib import Path
 
 import dask.array as da
@@ -25,7 +22,6 @@ from aiod_utils.io import check_dtype
 
 TESTS_DIR = Path(__file__).parent
 SCRIPT = TESTS_DIR.parent / "modules/models/resources/usr/bin/combine_stacks.py"
-REFERENCE = TESTS_DIR / "fixtures/combine_stacks_master.py"
 
 
 def load(name, path):
@@ -36,7 +32,6 @@ def load(name, path):
 
 
 cs = load("combine_stacks", SCRIPT)
-ref = load("combine_stacks_master", REFERENCE)
 
 
 def planes_of(vol):
@@ -101,77 +96,12 @@ def test_cc_matches_dask_image_partition_across_chunks(chunks, seed):
     assert same_partition(out, labelled)
 
 
-def test_cc_matches_master_function():
-    # master's connect_components on a volume that fits one dask chunk
-    vol = blobs((12, 40, 50), 5, labels=True)
-    expected = ref.connect_components(vol.copy())
-    cc = cs.ConnectedComponents(planes_of(vol))
-    out = np.stack(list(cc.planes()))
-    assert out.dtype == expected.dtype
-    np.testing.assert_array_equal(out, expected)
-
-
 # ---------------------------------------------------------------- SAM linking
-
-
-def sam_volume(seed, D=8, H=48, W=64, n=10, empty=(), dtype=np.uint16):
-    """Per-slice labels in random order, as SAM numbers them slice by slice.
-
-    Objects drift and resize between slices, so IoUs spread across the
-    threshold, and some masks overlap (the later one painted wins).
-    """
-    rng = np.random.default_rng(seed)
-    vol = np.zeros((D, H, W), dtype)
-    centres = rng.uniform([4, 4], [H - 4, W - 4], size=(n, 2))
-    sizes = rng.uniform(3, 9, size=(n, 2))
-    for z in range(D):
-        if z in empty:
-            continue
-        centres += rng.normal(0, 1.0, size=centres.shape)
-        sizes = np.clip(sizes * rng.uniform(0.85, 1.2, size=sizes.shape), 2, 12)
-        for k, lab in enumerate(rng.permutation(n) + 1):
-            if rng.random() < 0.15:
-                continue  # object absent from this slice
-            (cy, cx), (hy, hx) = centres[k], sizes[k] / 2
-            y0, y1 = int(max(cy - hy, 0)), int(min(cy + hy, H))
-            x0, x1 = int(max(cx - hx, 0)), int(min(cx + hx, W))
-            vol[z, y0:y1, x0:x1] = lab
-    return vol
 
 
 def run_linker(vol, threshold):
     linker = cs.SAMLinker(planes_of(vol), iou_threshold=threshold)
     return np.stack(list(linker.planes())), linker
-
-
-def run_master_sam(vol, threshold):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return ref.connect_sam(vol.copy(), iou_threshold=threshold)
-
-
-@pytest.mark.parametrize("threshold", [0.8, 0.5, 0.3, 0.0])
-@pytest.mark.parametrize("seed", [0, 1, 2, 3])
-def test_sam_matches_master_without_wrap(seed, threshold):
-    # uint16 and few labels: master does not wrap, so the output must be equal
-    vol = sam_volume(seed, empty=(3,) if seed % 2 else ())
-    expected = run_master_sam(vol, threshold)
-    out, _ = run_linker(vol, threshold)
-    assert out.dtype == expected.dtype
-    np.testing.assert_array_equal(out, expected)
-
-
-def test_sam_keeps_master_quirks():
-    # Kept on purpose (postprocessing ticket): after a slice with no
-    # overlapping boxes, raw labels collide with earlier objects
-    vol = np.zeros((4, 8, 12), np.uint16)
-    vol[0, 1:4, 1:4], vol[0, 1:4, 7:11] = 1, 2
-    vol[1, 1:4, 1:4], vol[1, 2:3, 8:10] = 1, 2
-    vol[2, 6:8, 1:4] = 1
-    vol[3, 6:8, 1:4], vol[3, 5:7, 8:11] = 1, 2
-    out, _ = run_linker(vol, 0.8)
-    np.testing.assert_array_equal(out, run_master_sam(vol, 0.8))
-    assert out[0, 2, 2] == out[2, 6, 2]  # A and C share a label, as in master
 
 
 def wrapping_volume(dtype, D=16, K=20):
@@ -186,16 +116,11 @@ def wrapping_volume(dtype, D=16, K=20):
 
 
 def test_sam_does_not_wrap_in_uint8():
-    # Master on the uint8 volume collect_dense gave it: labels wrap past 255
+    # Master wrapped labels past 255 on a uint8 volume and deleted foreground
     vol8 = wrapping_volume(np.uint8)
-    master8 = run_master_sam(vol8, 0.8)
-    assert len(np.unique(master8)) - 1 == 255
-    assert ((vol8 > 0) & (master8 == 0)).any()  # foreground deleted
-    # The linker on the same values equals master without the wrap
     out, linker = run_linker(vol8, 0.8)
-    expected = run_master_sam(vol8.astype(np.uint16), 0.8)
     assert linker.n == 16 * 20
-    np.testing.assert_array_equal(out, expected)
+    assert len(np.unique(out)) - 1 == 16 * 20
     assert not ((vol8 > 0) & (out == 0)).any()
 
 

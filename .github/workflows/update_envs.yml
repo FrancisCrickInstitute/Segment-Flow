@@ -4,6 +4,7 @@
 #   1. Receives a repository_dispatch event from the package repo
 #   2. Finds every conda environment YAML under envs/ (any depth)
 #   3. Patches all occurrences of `my-package==<old>` → `my-package==<new>`
+#      (including pins with extras, e.g. `my-package[extra]==<old>`)
 #   4. Opens a PR for human review using the gh CLI
 
 name: Update envs with new AIoD packages
@@ -49,10 +50,11 @@ jobs:
           # also matches "aiod_registry" in the file.
           PACKAGE_PATTERN=$(echo "$PACKAGE" | sed -E 's/[-_]/[-_]/g')
 
-          # Regex replaces both pip-style (`my-package==1.0.0`) and
-          # conda-style (`- my-package=1.0.0`) pins.
+          # Regex replaces pip-style (`my-package==1.0.0`), pip-style with
+          # extras (`my-package[extra]==1.0.0`) and conda-style
+          # (`- my-package=1.0.0`) pins.
           echo "$FILES" | xargs sed -i \
-            -E "s/(${PACKAGE_PATTERN}[=><]+?)[0-9]+\.[0-9]+(\.[0-9]+)?/\1${VERSION}/g"
+            -E "s/(${PACKAGE_PATTERN}(\[[^]]*\])?[=><]+)[0-9]+\.[0-9]+(\.[0-9]+)?/\1${VERSION}/g"
 
           # Check whether anything actually changed
           if git diff --quiet; then

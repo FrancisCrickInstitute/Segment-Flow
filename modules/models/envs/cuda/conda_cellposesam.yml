@@ -4,11 +4,12 @@ channels:
 dependencies:
   - python=3.11
   - pyyaml
+  - openjdk
   - pip
   - pip:
     - --extra-index-url https://download.pytorch.org/whl/cu126
     - torch==2.11.0+cu126
     - torchvision==0.26.0+cu126
-    - numpy==1.26.4
+    - numpy>=2.1
     - cellpose>=4
-    - aiod_utils==0.2.0
+    - aiod_utils[bioformats]==0.4.0

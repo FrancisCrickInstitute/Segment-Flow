@@ -5,14 +5,15 @@ channels:
 dependencies:
   - python=3.11
   - pyyaml
+  - openjdk
   - pip
   - pip:
     - --extra-index-url https://download.pytorch.org/whl/cu126
     - scikit-image
     - torch==2.11.0+cu126
     - torchvision==0.26.0+cu126
-    - numba==0.59.0
-    - numpy==1.26.4
+    - numba>=0.60
+    - numpy>=2.1
     - empanada-dl==0.1.6
     - tqdm
-    - aiod_utils==0.2.0
+    - aiod_utils[bioformats]==0.4.0
