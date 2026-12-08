@@ -165,8 +165,7 @@ workflow {
              """.stripIndent()
     checkRevision()
 
-    // Handlers rather than onComplete:/onError: sections, which need Nextflow 25.10+.
-    // Under the strict parser `workflow` is null inside them, hence the alias
+    // Under the strict parser `workflow` is null inside these handlers, hence the alias
     def run = workflow
     run.onComplete {
         def end_timestamp = new java.util.Date().format( 'yyyy-MM-dd HH:mm:ss' )
