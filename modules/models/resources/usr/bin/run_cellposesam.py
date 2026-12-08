@@ -19,7 +19,7 @@ def run_cellpose(
     # NOTE: This is just a link to the Cellpose-SAM model, but circumvents Cellpose's fixed model location
     # Initialize Cellpose-SAM model
     cp_model = models.CellposeModel(
-        gpu=device.type == "cuda",
+        device=device,
         pretrained_model=str(Path(model_chkpt).readlink()),
     )
     # Extract model config arguments
