@@ -4,29 +4,23 @@ from functools import partial
 from pathlib import Path
 
 import aiod_utils.rle as aiod_rle
-import dask.array as da
-import dask_image.ndmeasure
 import numpy as np
 import psutil
-import skimage.measure
+import scipy.ndimage as ndi
 import tifffile
 from aiod_utils.io import (
     check_dtype,
     extract_idxs_from_fname,
     get_combined_mask_name,
     get_mask_name,
-    reduce_dtype,
 )
 from aiod_utils.preprocess import (
     get_downsample_factor,
     get_prep_hash,
     load_methods,
 )
-from numba import jit, prange
-from numba.core import types
-from numba.typed import Dict
-from skimage.segmentation import relabel_sequential
-from tqdm import tqdm
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 WORKING_DTYPE = np.uint16
 # offset labels wrap at this value
@@ -52,151 +46,165 @@ def get_preprocess_methods(config_path: str, prep_hash: str) -> list[dict]:
     )
 
 
-def connect_components(all_masks: np.ndarray):
-    # Convert to dask array
-    all_masks = da.from_array(all_masks)
-    # Get the connected components, combining masks from consecutive frames
-    labelled, num_holes = dask_image.ndmeasure.label(all_masks)
-    labelled = labelled.compute()
-    num_holes = int(num_holes)
-    # Get the appropriate dtype from the number of holes, and convert to numpy array
-    return reduce_dtype(labelled, max_val=num_holes)
+# Postprocessing streams like the combine: pass 1 walks the combined planes and
+# builds small per-object tables, pass 2 walks them again (make_planes()
+# rebuilds the iterator from the substack files) and applies the tables.
+# Neither pass holds the volume.
 
 
-@jit(nopython=True, parallel=True, fastmath=True)
-def mask_iou_batch(
-    box_matches, curr_slice_bool, next_slice_bool, curr_label_dict, next_label_dict
-):
-    # Initialize the array to store the IoUs
-    n = len(box_matches)
-    ious = np.zeros(n)
-    # Parallel loop over the box matches
-    for i in prange(n):
-        # Extract the boolean masks for the current and next labels
-        curr_label, next_label = box_matches[i]
-        curr_mask = curr_slice_bool[..., curr_label_dict[curr_label]]
-        next_mask = next_slice_bool[..., next_label_dict[next_label]]
-        # Calculate the IoU
-        # Inlined here to help numba optimise
-        union = np.count_nonzero(np.logical_or(curr_mask, next_mask))
-        if union == 0:
-            ious[i] = 0.0
-        else:
-            intersection = np.count_nonzero(np.logical_and(curr_mask, next_mask))
-            ious[i] = intersection / union
-    return ious
+def dense_dtype(single: bool, mask_type: str, max_val: int) -> np.dtype:
+    """The dtype master's dense volume had before postprocessing.
+
+    A single substack kept its decoded dtype (bool for binary, uint16 for
+    instance); several were reduced to the smallest dtype fitting max_val.
+    """
+    if single:
+        return np.dtype(bool) if mask_type == "binary" else np.dtype(np.uint16)
+    return np.dtype(check_dtype(None, max_val=max_val))
 
 
-def filter_overlaps(curr_slice, next_slice):
-    # Get the bounding boxes for each region in the current and next slices
-    rps = skimage.measure.regionprops(curr_slice)
-    boxes1 = np.array([rp.bbox for rp in rps])
-    labels1 = np.array([rp.label for rp in rps])
+class ConnectedComponents:
+    """3D 6-connected components of the nonzero voxels, two passes over the planes.
 
-    rps = skimage.measure.regionprops(next_slice)
-    boxes2 = np.array([rp.bbox for rp in rps])
-    labels2 = np.array([rp.label for rp in rps])
+    Pass 1 labels each plane's foreground in 2D (4-connected) and joins labels
+    that overlap the previous plane, then resolves them with
+    scipy.sparse.csgraph.connected_components. Components are numbered by
+    their first voxel in z-raster order, as scipy.ndimage.label numbers them
+    on the whole volume. Pass 2 (planes()) labels each plane again and maps it
+    through the resulting lookup table.
 
-    # Check for overlaps between the boxes in the two slices
-    box_matches = []
+    dask_image.ndmeasure.label, used before, works the same way per dask
+    chunk. Its numbering matches this one while the volume fits one chunk;
+    above that only the partition matches.
+    """
 
-    for i, box1 in enumerate(boxes1):
-        for j, box2 in enumerate(boxes2):
-            res = check_overlap(box1, box2)
-            if res:
-                box_matches.append((labels1[i], labels2[j]))
-    return box_matches
-
-
-def check_overlap(box1, box2):
-    # Box: [min_row, min_col, max_row, max_col]
-    # https://stackoverflow.com/a/40795835
-    # We compare x & y coords of bottom-left & top-right corners
-    # Bottom-left: min_col (x), max_row (y)
-    # Top-right: max_col (x), min_row (y)
-    # Note that higher y is lower in the image: (0,0) is top-left
-    return not (
-        box1[3] < box2[1] or box1[1] > box2[3] or box1[2] < box2[0] or box1[0] > box2[2]
-    )
-
-
-def connect_sam(all_masks, iou_threshold):
-    for idx in tqdm(range(all_masks.shape[0] - 1)):
-        # Create a matrix to store all combinations of IoUs
-        curr_slice = all_masks[idx]
-        next_slice = all_masks[idx + 1]
-
-        # Get the unique labels in the current and next slices
-        curr_labels = np.unique(curr_slice)
-        next_labels = np.unique(next_slice)
-        # Get a numba-compatible dictionary for the labels to allow for later indexing
-        curr_label_dict = Dict.empty(key_type=types.uint16, value_type=types.uint16)
-        next_label_dict = Dict.empty(key_type=types.uint16, value_type=types.uint16)
-        curr_label_dict.update(
-            {label: np.uint16(i) for i, label in enumerate(curr_labels)}
+    def __init__(self, make_planes):
+        self.make_planes = make_planes
+        self.offsets, edges, total, prev = [], [], 0, None
+        for plane in make_planes():
+            lab, n = ndi.label(plane != 0)
+            ids = np.where(lab > 0, lab.astype(np.int64) + total, 0)
+            if prev is not None:
+                both = (prev > 0) & (ids > 0)
+                if both.any():
+                    # (previous id, current id) pairs, packed for np.unique
+                    edges.append(np.unique((prev[both] << 32) | ids[both]))
+            self.offsets.append(total)
+            total += n
+            prev = ids
+        keys = np.concatenate(edges) if edges else np.zeros(0, dtype=np.int64)
+        graph = coo_matrix(
+            (np.ones(len(keys), dtype=np.int8), (keys >> 32, keys & 0xFFFFFFFF)),
+            shape=(total + 1, total + 1),
         )
-        next_label_dict.update(
-            {label: np.uint16(i) for i, label in enumerate(next_labels)}
+        _, comp = connected_components(graph, directed=False)
+        # Provisional ids 1..total; number components by their lowest id
+        comp = comp[1:]
+        uniq, first = np.unique(comp, return_index=True)
+        final = np.zeros(int(comp.max()) + 1 if comp.size else 1, dtype=np.int64)
+        final[uniq[np.argsort(first)]] = np.arange(1, len(uniq) + 1)
+        self.lut = np.concatenate([[0], final[comp]]).astype(np.int64)
+        self.n = len(uniq)
+        self.dtype = np.dtype(check_dtype(None, max_val=self.n))
+
+    def planes(self):
+        lut = self.lut.astype(self.dtype)
+        for z, plane in enumerate(self.make_planes()):
+            lab, _ = ndi.label(plane != 0)
+            out = lut[np.where(lab > 0, lab + self.offsets[z], 0)]
+            yield out
+
+
+def bounding_boxes(plane: np.ndarray):
+    """Labels present in the plane and their (min_row, min_col, max_row, max_col)."""
+    labels, boxes = [], []
+    for i, sl in enumerate(ndi.find_objects(plane), start=1):
+        if sl is not None:
+            labels.append(i)
+            boxes.append((sl[0].start, sl[1].start, sl[0].stop, sl[1].stop))
+    return np.array(labels, dtype=np.int64), np.array(boxes, dtype=np.int64).reshape(-1, 4)
+
+
+class SAMLinker:
+    """Link per-slice SAM labels across z, two passes over the planes.
+
+    SAM runs on one slice at a time, so the same number means unrelated
+    objects in different slices. For each pair (z, z+1), as master did:
+      - candidates are label pairs whose bounding boxes touch or overlap;
+      - a label of z+1 takes the z label it overlaps with IoU >= threshold
+        (the highest such label if several qualify);
+      - every other label of z+1 is numbered from plane z's max + 1;
+      - if no bounding boxes overlap, plane z+1 keeps its raw labels.
+    Finally labels are made sequential, as relabel_sequential did.
+
+    The last two rules can give unrelated objects one label. They are kept
+    to match master; changing them is model-aware postprocessing, not part of
+    combining. One master bug is fixed: labels are held in int64 here, so
+    they no longer wrap at the volume's dtype (uint8 whenever a
+    multi-substack volume had at most 255 raw labels).
+
+    Pass 1 stores one small mapping per plane and the labels used. Pass 2
+    (planes()) applies them to the raw planes.
+    """
+
+    def __init__(self, make_planes, iou_threshold: float):
+        self.make_planes = make_planes
+        self.iou_threshold = iou_threshold
+        self.mappings, used, prev = [], [], None
+        for raw in make_planes():
+            raw = raw.astype(np.int64, copy=False)
+            mapping = None if prev is None else self.match(prev, raw)
+            cur = raw if mapping is None else mapping[raw]
+            used.append(np.unique(cur))
+            self.mappings.append(mapping)
+            prev = cur
+        used = np.unique(np.concatenate(used)) if used else np.zeros(0, dtype=np.int64)
+        self.used = used[used > 0]
+        self.n = len(self.used)
+        self.dtype = np.dtype(check_dtype(None, max_val=self.n))
+
+    def match(self, curr: np.ndarray, nxt: np.ndarray):
+        """Mapping from nxt's raw labels to linked labels, or None to keep them."""
+        curr_labels, curr_boxes = bounding_boxes(curr)
+        next_labels, next_boxes = bounding_boxes(nxt)
+        b1, b2 = curr_boxes[:, None, :], next_boxes[None, :, :]
+        touching = ~(
+            (b1[..., 3] < b2[..., 1])
+            | (b1[..., 1] > b2[..., 3])
+            | (b1[..., 2] < b2[..., 0])
+            | (b1[..., 0] > b2[..., 2])
         )
+        # Row-major order: by current label, then next label, as master looped
+        i, j = np.nonzero(touching)
+        if i.size == 0:
+            return None
+        c, n = curr_labels[i], next_labels[j]
+        # IoU from one joint histogram of the plane pair
+        k = int(nxt.max()) + 1
+        both = (curr > 0) & (nxt > 0)
+        pair_keys, pair_counts = np.unique(curr[both] * k + nxt[both], return_counts=True)
+        wanted = c * k + n
+        pos = np.minimum(np.searchsorted(pair_keys, wanted), max(len(pair_keys) - 1, 0))
+        found = pair_keys[pos] == wanted if len(pair_keys) else np.zeros(len(wanted), bool)
+        inter = np.where(found, pair_counts[pos] if len(pair_keys) else 0, 0)
+        area_c = np.bincount(curr.ravel())[c]
+        area_n = np.bincount(nxt.ravel())[n]
+        iou = inter / (area_c + area_n - inter)
+        mapping = np.zeros(k, dtype=np.int64)
+        # Later qualifying pairs overwrite earlier ones, so the highest label wins
+        for cl, nl in zip(c[iou >= self.iou_threshold], n[iou >= self.iou_threshold]):
+            mapping[nl] = cl
+        unmatched = np.flatnonzero(mapping == 0)[1:]
+        start = int(curr.max()) + 1
+        mapping[unmatched] = np.arange(start, start + len(unmatched))
+        return mapping
 
-        # Restrict to only overlapping boxes
-        box_matches = filter_overlaps(curr_slice, next_slice)
-
-        # No matches, skip
-        if len(box_matches) > 0:
-            # Create boolean masks for each label in the current and next slices
-            # Effectively converts (H, W) int array into (H, W, N) boolean where N is the number of labels
-            curr_slice_bool = curr_slice[..., None] == curr_labels
-            next_slice_bool = next_slice[..., None] == next_labels
-
-            # Calculate IoUs for all pairs of overlapping boxes
-            ious = mask_iou_batch(
-                box_matches,
-                curr_slice_bool,
-                next_slice_bool,
-                curr_label_dict,
-                next_label_dict,
-            )
-            # Get the max label from the current slice to assign to to ensure no conflict
-            max_label = curr_labels.max() + 1
-            # Create an array mapping the next labels to the current labels
-            mapping_arr = np.full(
-                int(next_labels.max() + 1), fill_value=0, dtype=np.uint16
-            )
-            # Iterate over the matches and check which ones sufficiently overlap
-            for iou, (curr_label, next_label) in zip(ious, box_matches, strict=True):
-                # If threshold met, remap label
-                if iou >= iou_threshold:
-                    mapping_arr[next_label] = curr_label
-            # Need to account for all other labels
-            for i, val in enumerate(mapping_arr):
-                # Fill in the labels that were not matched
-                if val == 0:
-                    # Skip background
-                    if i == 0:
-                        continue
-                    # Set to the next available label
-                    mapping_arr[i] = max_label
-                    max_label += 1
-            # Remap the labels in the next slice
-            # Fancy mapping: https://stackoverflow.com/a/55950051
-            all_masks[idx + 1] = mapping_arr[next_slice.copy()]
-    # Relabel the masks to get consecutive labels from 1 to N
-    (
-        all_masks,
-        _,
-        _,
-    ) = relabel_sequential(all_masks)
-    return reduce_dtype(all_masks)
-
-
-def mask_iou(masks1: np.ndarray, masks2: np.ndarray):
-    intersection = np.sum(np.logical_and(masks1, masks2))
-    union = np.sum(np.logical_or(masks1, masks2))
-    if union == 0:
-        return 0.0
-    else:
-        return intersection / union
+    def planes(self):
+        for z, raw in enumerate(self.make_planes()):
+            mapping = self.mappings[z]
+            cur = raw if mapping is None else mapping[raw]
+            out = np.where(cur > 0, np.searchsorted(self.used, cur) + 1, 0)
+            yield out.astype(self.dtype)
 
 
 class RLETile:
@@ -213,6 +221,15 @@ class RLETile:
         # mask_type as recorded in the file, None if absent
         self.meta_mask_type = self.metadata.get("metadata", {}).get("mask_type")
         self.mask_type = self.meta_mask_type or aiod_rle.check_rle_type(rle)
+        # Run lengths as uint32 arrays take far less memory than lists of ints
+        for entry in self._entries(rle[:-1]):
+            entry["counts"] = np.asarray(entry["counts"], dtype=np.uint32)
+
+    def _entries(self, rle_slices: list):
+        """Every RLE entry of the given slices: one per slice if binary, one per instance otherwise."""
+        if self.mask_type == "binary":
+            return rle_slices
+        return [entry for rle_slice in rle_slices for entry in rle_slice]
 
     @classmethod
     def load(cls, path: str | Path) -> "RLETile":
@@ -227,7 +244,7 @@ class RLETile:
         """Non-zero values present in the decoded substack."""
         if self.mask_type == "binary":
             # Odd-indexed counts are foreground runs
-            has_fg = any(sum(entry["counts"][1::2]) for entry in self.rle[:-1])
+            has_fg = any(entry["counts"][1::2].any() for entry in self.rle[:-1])
             return np.array([1] if has_fg else [], dtype=np.int64)
         idxs = np.fromiter(
             (entry["idx"] for rle_slice in self.rle[:-1] for entry in rle_slice),
@@ -236,6 +253,9 @@ class RLETile:
         return np.unique(idxs[idxs > 0])
 
     def __getitem__(self, i: int) -> np.ndarray:
+        # aiod_rle's run-length loop is slow on numpy scalars: hand it lists
+        for entry in self._entries([self.rle[i]]):
+            entry["counts"] = entry["counts"].tolist()
         mask, _ = aiod_rle.decode(
             [self.rle[i], self.metadata], mask_type=self.mask_type
         )
@@ -394,32 +414,25 @@ def write_tiff(
         def to_page(plane):
             return plane.astype(dtype, copy=False)
 
+    # ImageJ TIFFs hold at most uint16. Postprocessing can number more labels
+    # than that (connect_sam no longer wraps them). Writing plain TIFFs for
+    # uint32 is postponed (AIOD-383) until this case is seen in practice.
+    if np.dtype(dtype).itemsize > 2:
+        raise ValueError(
+            "The combined mask has more than 65,535 labels, which TIFF output "
+            "cannot hold. Rerun with RLE output (output_format = 'rle'), and "
+            "please report this case to the AIoD team."
+        )
+
+    def pages():
+        for plane in make_planes():
+            page = to_page(plane)
+            yield page
+
     # metadata dict is serialised as JSON into the TIFF ImageDescription tag
     tifffile.imwrite(
-        save_path,
-        map(to_page, make_planes()),
-        shape=shape,
-        dtype=dtype,
-        metadata=metadata,
-        imagej=True,
+        save_path, pages(), shape=shape, dtype=dtype, metadata=metadata, imagej=True
     )
-
-
-def collect_dense(planes, image_size: tuple[int, int, int], single: bool, mask_type: str):
-    """Stack the planes into one array: (D, H, W), or (H, W) if D == 1.
-
-    Multiple substacks give the smallest dtype that fits. A single substack
-    is returned as bool or WORKING_DTYPE
-    """
-    D, H, W = image_size
-    dense = np.empty((D, H, W), dtype=WORKING_DTYPE)
-    for z, plane in enumerate(planes):
-        dense[z] = plane
-    if D == 1:
-        dense = dense[0]
-    if not single:
-        return reduce_dtype(dense)
-    return dense.astype(bool) if mask_type == "binary" else dense
 
 
 if __name__ == "__main__":
@@ -543,32 +556,45 @@ if __name__ == "__main__":
 
     out_shape = image_size[1:] if image_size[0] == 1 else image_size
     print(f"Combined masks shape: {out_shape}")
-    combined_masks = None
-    if cli_args.postprocess:
-        combined_masks = collect_dense(
-            make_planes(),
-            image_size,
-            single=len(cli_args.masks) == 1,
-            mask_type=decoded_mask_type,
+    output_format = cli_args.output_format.lower()
+    # Resolve the output mask type before postprocessing. For TIFF, 'auto'
+    # takes the type recorded in the substacks. For RLE, the recorded type
+    # wins over the CLI value; if neither is known it is inferred at the end.
+    if output_format == "tiff":
+        resolved_mask_type = (
+            mask_type_from_file
+            if cli_args.output_mask_type == "auto"
+            else cli_args.output_mask_type
         )
+    else:
+        resolved_mask_type = mask_type_from_file or (
+            cli_args.output_mask_type if cli_args.output_mask_type != "auto" else None
+        )
+    # Postprocessing only relabels the foreground, so a binary output is
+    # the same with or without it
+    postprocess = cli_args.postprocess and resolved_mask_type != "binary"
+    if cli_args.postprocess and not postprocess:
+        print("Output is binary: skipping postprocessing, it would not change it")
+    # dtype of the postprocessed planes, as master's dense result had it
+    out_dtype = None
+    if postprocess:
         print("Postprocessing masks...")
         if cli_args.model == "sam" or cli_args.model == "sam2":
-            # No need to align over slices if there are none! Labels consecutive already
-            if combined_masks.ndim > 2:
-                combined_masks = connect_sam(
-                    combined_masks, iou_threshold=cli_args.iou_threshold
+            if image_size[0] > 1:
+                linker = SAMLinker(make_planes, iou_threshold=cli_args.iou_threshold)
+                make_planes, out_dtype = linker.planes, linker.dtype
+            else:
+                # A single slice has nothing to link. It is written as master
+                # wrote its dense copy, so only its dtype changes
+                max_val = max(int(plane.max()) for plane in make_planes())
+                out_dtype = dense_dtype(
+                    len(cli_args.masks) == 1, decoded_mask_type, max_val
                 )
         else:
-            combined_masks = connect_components(combined_masks)
-        # Squeeze the array in case there is only one slice
-        combined_masks = np.squeeze(combined_masks)
-        out_shape = combined_masks.shape
-
-        def make_planes():
-            return iter(combined_masks if combined_masks.ndim > 2 else [combined_masks])
+            components = ConnectedComponents(make_planes)
+            make_planes, out_dtype = components.planes, components.dtype
 
     # Save the masks
-    output_format = cli_args.output_format.lower()
     save_path = get_combined_mask_name(cli_args.mask_fname, output_format)
     # Get downsample factor for metadata if used.
     # NOTE: Our Napari plugin uses this as an identifier to rescale for visualization
@@ -588,12 +614,6 @@ if __name__ == "__main__":
         else {}
     )
     if output_format == "tiff":
-        # Resolve 'auto' using the mask type recorded in the individual patches
-        resolved_mask_type = (
-            mask_type_from_file
-            if cli_args.output_mask_type == "auto"
-            else cli_args.output_mask_type
-        )
         write_tiff(
             make_planes,
             out_shape,
@@ -601,29 +621,20 @@ if __name__ == "__main__":
             # Binary masks are written as uint8 0/255 for clean display
             binary=resolved_mask_type == "binary",
             metadata=metadata,
-            dtype=None if combined_masks is None else combined_masks.dtype,
+            dtype=out_dtype,
             # Known without decoding when nothing overlaps
             max_val=(
                 combined_max(tiles, image_size)
-                if combined_masks is None
+                if not postprocess
                 and not is_overlap
                 and resolved_mask_type != "binary"
                 else None
             ),
         )
     else:
-        # Reuse mask_type from decoded patches; fall back to CLI value (infer if 'auto' and absent)
-        resolved_mask_type = mask_type_from_file or (
-            cli_args.output_mask_type if cli_args.output_mask_type != "auto" else None
-        )
         if resolved_mask_type is None:
-            resolved_mask_type = (
-                infer_mask_type(make_planes())
-                if combined_masks is None
-                else aiod_rle.check_mask_type(combined_masks)
-            )
+            resolved_mask_type = infer_mask_type(make_planes())
         write_rle(make_planes(), save_path, resolved_mask_type, metadata)
-    del combined_masks
     # Remove the (symlinked) individual masks now that they are combined
     for mask_path in cli_args.masks:
         (Path(cli_args.output_dir) / mask_path).unlink()
