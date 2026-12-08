@@ -1,9 +1,25 @@
+import warnings
 from pathlib import Path
 
+import numpy as np
 import yaml
 from cellpose import models
 from model_utils import get_device
 from utils import create_argparser_inference, get_model_name_type, load_img, save_masks
+
+
+def set_axes(img: np.ndarray, config: dict) -> None:
+    """Set the axes for a CZYX image, keeping the user's do_3D unless there is one slice"""
+    config["channel_axis"], config["z_axis"] = 0, 1
+    if img.shape[1] == 1:
+        config["do_3D"] = False
+        # Cellpose runs in 3D when stitch_threshold > 0, which fails on one slice
+        if config["stitch_threshold"] > 0:
+            warnings.warn(
+                f"Single slice: ignoring stitch_threshold={config['stitch_threshold']}",
+                stacklevel=2,
+            )
+            config["stitch_threshold"] = 0.0
 
 
 def run_cellpose(
@@ -48,8 +64,7 @@ if __name__ == "__main__":
         num_slices=cli_args.num_slices,
         dim_order="CZYX",
     )
-    config["channel_axis"], config["z_axis"] = 0, 1
-    config["do_3D"] = img.shape[1] > 1
+    set_axes(img, config)
 
     # Extract the segment and nucleus channels
     config["channels"] = [
