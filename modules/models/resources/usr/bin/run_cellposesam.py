@@ -56,26 +56,13 @@ if __name__ == "__main__":
         num_slices=cli_args.num_slices,
         dim_order="CZYX",
     )
-    # Squeeze the image to avoid specifying a z or channel axis for single slice/channel images
-    # As Cellpose does some checking underneath which leads to errors
-    img = img.squeeze()
-    # Ensure config has the correct channel and z axis
-    shape = img.shape
-    if shape[0] == cli_args.channels:
-        config["channel_axis"] = 0
-    elif shape[1] == cli_args.channels:
-        config["channel_axis"] = 1
+    if img.shape[1] == 1:  # Cellpose-SAM rejects a z_axis on a single slice
+        img = img[:, 0]
+        config["channel_axis"], config["z_axis"] = 0, None
     else:
-        config["channel_axis"] = None
-    if shape[0] == cli_args.num_slices:
-        config["z_axis"] = 0
-    elif shape[1] == cli_args.num_slices:
-        config["z_axis"] = 1
-    else:
-        config["z_axis"] = None
-    # Ensure 3D properly set
+        config["channel_axis"], config["z_axis"] = 0, 1
     # TODO: Does Cellpose-SAM still need this or does it better handle 3D in 2D mode?
-    config["do_3D"] = cli_args.num_slices > 1
+    config["do_3D"] = config["z_axis"] is not None
 
     device = get_device(model_type=get_model_name_type(cli_args.model_type))
 

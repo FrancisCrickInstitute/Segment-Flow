@@ -48,22 +48,8 @@ if __name__ == "__main__":
         num_slices=cli_args.num_slices,
         dim_order="CZYX",
     )
-    # Ensure config has the correct channel and z axis
-    shape = img.shape
-    if shape[0] == cli_args.channels:
-        config["channel_axis"] = 0
-    elif shape[1] == cli_args.channels:
-        config["channel_axis"] = 1
-    else:
-        config["channel_axis"] = None
-    if shape[0] == cli_args.num_slices:
-        config["z_axis"] = 0
-    elif shape[1] == cli_args.num_slices:
-        config["z_axis"] = 1
-    else:
-        config["z_axis"] = None
-
-    config["do_3D"] = cli_args.num_slices > 1
+    config["channel_axis"], config["z_axis"] = 0, 1
+    config["do_3D"] = img.shape[1] > 1
 
     # Extract the segment and nucleus channels
     config["channels"] = [
