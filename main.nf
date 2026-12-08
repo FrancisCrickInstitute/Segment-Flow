@@ -74,13 +74,21 @@ def validateParams(params) {
     }
 }
 
+// Map keys are sorted so their order can't change the hash; list order
+// (e.g. preprocessing steps, [H, W, D] sizes) is meaningful and kept
+def canonical(value) {
+    if ( value instanceof Map )  return value.sort().collectEntries { k, v -> [k, canonical(v)] }
+    if ( value instanceof List ) return value.collect { v -> canonical(v) }
+    return value
+}
+
 def paramHash(params) {
     // Exclude params that don't affect output content
     def excluded = ['help', 'param_hash', 'root_dir', 'output_format'] as Set
     def src = params
         .findAll { k, _v -> !(k in excluded) }
         .sort()
-        .collect { k, v -> "${k}=${v}" }
+        .collect { k, v -> "${k}=${canonical(v)}" }
         .join('|')
     java.security.MessageDigest.getInstance('MD5')
         .digest(src.bytes).encodeHex().toString()[0..7]
