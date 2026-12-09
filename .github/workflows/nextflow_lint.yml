@@ -54,16 +54,21 @@ jobs:
       # The hash names cached masks, so an unintended change stops every earlier
       # result being reused. An unknown model fails only after the banner prints,
       # so this also loads the whole workflow body without running any process.
+      # The two params files differ only in key order, which must not change the hash.
       - name: Config hash
         env:
-          EXPECTED_HASH: b7ba9c4c
+          EXPECTED_HASH: 04a0d18b
         run: |
-          out=$(nextflow run main.nf \
-            --img_dir tests/assets/test_splits_input.csv \
-            --model nosuch \
-            --preprocess '[{"name":"x"}]' 2>&1) || true
-          echo "$out"
-          grep -q 'Model nosuch not yet implemented' <<<"$out" \
-            || { echo "::error::Workflow did not reach the model check"; exit 1; }
-          grep -qE "Config Hash +: ${EXPECTED_HASH}\b" <<<"$out" \
-            || { echo "::error::Config hash is no longer ${EXPECTED_HASH}. Update EXPECTED_HASH only if the change is meant to invalidate cached masks."; exit 1; }
+          echo '{"preprocess": [{"name": "x", "params": {"a": 1, "b": [3, 2]}}, {"name": "y"}]}' > "$RUNNER_TEMP/a.json"
+          echo '{"preprocess": [{"params": {"b": [3, 2], "a": 1}, "name": "x"}, {"name": "y"}]}' > "$RUNNER_TEMP/b.json"
+          for params_file in "$RUNNER_TEMP/a.json" "$RUNNER_TEMP/b.json"; do
+            out=$(nextflow run main.nf \
+              --img_dir tests/assets/test_splits_input.csv \
+              --model nosuch \
+              -params-file "$params_file" 2>&1) || true
+            echo "$out"
+            grep -q 'Model nosuch not yet implemented' <<<"$out" \
+              || { echo "::error::Workflow did not reach the model check"; exit 1; }
+            grep -qE "Config Hash +: ${EXPECTED_HASH}\b" <<<"$out" \
+              || { echo "::error::Config hash for $(basename "$params_file") is no longer ${EXPECTED_HASH}. Update EXPECTED_HASH only if the change is meant to invalidate cached masks."; exit 1; }
+          done
