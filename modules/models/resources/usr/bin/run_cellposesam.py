@@ -1,10 +1,36 @@
+import warnings
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 from cellpose import models
 from model_utils import get_device
 from utils import create_argparser_inference, get_model_name_type, load_img, save_masks
+
+
+def set_axes(img: np.ndarray, config: dict) -> np.ndarray:
+    """Lay out a CZYX image as Cellpose 4 accepts it, setting the matching axes
+
+    Cellpose 4 rejects a z_axis unless it runs in 3D, which it also does when
+    stitch_threshold > 0. Planes segmented independently are passed as a ZCYX
+    batch instead.
+    """
+    if img.shape[1] == 1:
+        config["do_3D"] = False
+        if config["stitch_threshold"] > 0:
+            warnings.warn(
+                f"Single slice: ignoring stitch_threshold={config['stitch_threshold']}",
+                stacklevel=2,
+            )
+            config["stitch_threshold"] = 0.0
+        config["channel_axis"], config["z_axis"] = 0, None
+        return img[:, 0]
+    if config["do_3D"] or config["stitch_threshold"] > 0:
+        config["channel_axis"], config["z_axis"] = 0, 1
+        return img
+    config["channel_axis"], config["z_axis"] = 1, None
+    return img.transpose(1, 0, 2, 3)
 
 
 def run_cellpose(
@@ -56,26 +82,7 @@ if __name__ == "__main__":
         num_slices=cli_args.num_slices,
         dim_order="CZYX",
     )
-    # Squeeze the image to avoid specifying a z or channel axis for single slice/channel images
-    # As Cellpose does some checking underneath which leads to errors
-    img = img.squeeze()
-    # Ensure config has the correct channel and z axis
-    shape = img.shape
-    if shape[0] == cli_args.channels:
-        config["channel_axis"] = 0
-    elif shape[1] == cli_args.channels:
-        config["channel_axis"] = 1
-    else:
-        config["channel_axis"] = None
-    if shape[0] == cli_args.num_slices:
-        config["z_axis"] = 0
-    elif shape[1] == cli_args.num_slices:
-        config["z_axis"] = 1
-    else:
-        config["z_axis"] = None
-    # Ensure 3D properly set
-    # TODO: Does Cellpose-SAM still need this or does it better handle 3D in 2D mode?
-    config["do_3D"] = cli_args.num_slices > 1
+    img = set_axes(img, config)
 
     device = get_device(model_type=get_model_name_type(cli_args.model_type))
 
