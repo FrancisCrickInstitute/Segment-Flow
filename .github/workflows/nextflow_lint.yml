@@ -33,9 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 24.04 is the oldest version deployed (NEMO) and has only the v1 parser;
+        # 24.10 is the oldest supported version (manifest docsUrl/contributors) and has only the v1 parser;
         # 26.10 defaults to the strict v2 parser
-        nextflow: ["24.04.4", "26.10.5"]
+        nextflow: ["24.10.9", "26.10.5"]
     steps:
       - uses: actions/checkout@v6
 
