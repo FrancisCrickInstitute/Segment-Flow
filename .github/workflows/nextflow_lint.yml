@@ -1,0 +1,69 @@
+name: Nextflow lint
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: nf-core/setup-nextflow@v2
+        with:
+          version: "26.10.5"
+
+      - name: Lint
+        run: nextflow lint main.nf modules prebuild.nf
+
+  # Lint only runs the strict-syntax checker, which misses errors that surface when
+  # the script loads and anything that breaks on an older Nextflow, so load it too
+  load:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24.10 is the oldest supported version (manifest docsUrl/contributors) and has only the v1 parser;
+        # 26.10 defaults to the strict v2 parser
+        nextflow: ["24.10.9", "26.10.5"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: nf-core/setup-nextflow@v2
+        with:
+          version: ${{ matrix.nextflow }}
+
+      - name: Help
+        run: nextflow run main.nf --help
+
+      # The hash names cached masks, so an unintended change stops every earlier
+      # result being reused. An unknown model fails only after the banner prints,
+      # so this also loads the whole workflow body without running any process.
+      - name: Config hash
+        env:
+          EXPECTED_HASH: b7ba9c4c
+        run: |
+          out=$(nextflow run main.nf \
+            --img_dir tests/assets/test_splits_input.csv \
+            --model nosuch \
+            --preprocess '[{"name":"x"}]' 2>&1) || true
+          echo "$out"
+          grep -q 'Model nosuch not yet implemented' <<<"$out" \
+            || { echo "::error::Workflow did not reach the model check"; exit 1; }
+          grep -qE "Config Hash +: ${EXPECTED_HASH}\b" <<<"$out" \
+            || { echo "::error::Config hash is no longer ${EXPECTED_HASH}. Update EXPECTED_HASH only if the change is meant to invalidate cached masks."; exit 1; }

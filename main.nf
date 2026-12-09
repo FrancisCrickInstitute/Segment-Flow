@@ -48,11 +48,6 @@ def helpMessage() {
     """.stripIndent()
 }
 
-if ( params.help ) {
-    helpMessage()
-    exit 0
-}
-
 def validateParams(params) {
     def errors = []
 
@@ -79,9 +74,7 @@ def validateParams(params) {
     }
 }
 
-validateParams(params)
-
-def resolvedParamHash = params.param_hash ?: {
+def paramHash(params) {
     // Exclude params that don't affect output content
     def excluded = ['help', 'param_hash', 'root_dir', 'output_format'] as Set
     def src = params
@@ -91,26 +84,19 @@ def resolvedParamHash = params.param_hash ?: {
         .join('|')
     java.security.MessageDigest.getInstance('MD5')
         .digest(src.bytes).encodeHex().toString()[0..7]
-}()
+}
 
-// Default root/cache directory for masks, models etc. to be stored
-def root_dir            = params.root_dir
-// Construct other directories from root
-def cache_dir           = "${root_dir}/aiod_cache"
-def model_dir           = "${cache_dir}/${params.model}"
-def model_chkpt_dir     = "${model_dir}/checkpoints"
-params.model_chkpt_dir  = model_chkpt_dir  // needed by storeDir in modules
-params.cache_dir        = cache_dir  // needed by publishDir in modules
+// Set before the params below, which would otherwise change the hash.
 // The substack CSV is published per-run, so a front-end reading it gets this
 // run's job count rather than whatever the last run left behind
-params.resolved_param_hash = resolvedParamHash
+params.resolved_param_hash = params.param_hash ?: paramHash(params)
+// Cache directory for masks, models etc., needed by publishDir in modules
+params.cache_dir        = "${params.root_dir}/aiod_cache"
+// needed by storeDir in modules
+params.model_chkpt_dir  = "${params.cache_dir}/${params.model}/checkpoints"
 
 // Import processes from model modules
 include { setupModel; downloadArtifact; computeImageIds; preprocessImage; splitStacks; runModel; combineStacks } from './modules/models'
-
-def log_timestamp = new java.util.Date().format( 'yyyy-MM-dd HH:mm:ss' )
-
-// Could consider https://stackoverflow.com/a/71529563 for auto-printing
 
 // Null commitId means a local checkout was run directly, rather than Nextflow
 // resolving a git repository name, so there is no revision to report or pin.
@@ -135,26 +121,11 @@ def checkRevision() {
         """.stripIndent()
 }
 
-log.info banner() + """\
-         Started         : ${log_timestamp}
-         Model name      : ${params.model}
-         Model variant   : ${params.model_type}
-         Task            : ${params.task}
-         Model config    : ${params.model_config}
-         Config Hash     : ${resolvedParamHash}
-         Image filepaths : ${params.img_dir}
-         ---
-         Cache directory : ${model_dir}
-         Work directory  : ${workDir}
-         Profile         : ${workflow.profile}
-         Revision        : ${revisionLabel()}
-         ---
-         Full Command    : ${workflow.commandLine}
-         ════════════════════════════════════════════════════
-         """.stripIndent()
-
-checkRevision()
-
+// Parse a registry metadata JSON into a (label, name, location, type) tuple
+def parseMeta(label, meta_file) {
+    def m = new groovy.json.JsonSlurper().parse(meta_file)
+    tuple(label, m.name, m.location, m.type)
+}
 
 // NOTE: Mirrors aiod_utils.io.get_mask_name() - keep both in sync if this changes.
 // resolvedParamHash encodes all relevant params to ensure uniqueness
@@ -165,6 +136,57 @@ def getMaskName(image_id, prep_hash, resolvedParamHash) {
 
 // TODO: Name this workflow when finetuning is implemented for multiple workflows
 workflow {
+    if ( params.help ) {
+        helpMessage()
+        exit 0
+    }
+    validateParams(params)
+
+    def resolvedParamHash = params.resolved_param_hash
+    def model_dir = "${params.cache_dir}/${params.model}"
+    // Could consider https://stackoverflow.com/a/71529563 for auto-printing
+    def log_timestamp = new java.util.Date().format( 'yyyy-MM-dd HH:mm:ss' )
+    log.info banner() + """\
+             Started         : ${log_timestamp}
+             Model name      : ${params.model}
+             Model variant   : ${params.model_type}
+             Task            : ${params.task}
+             Model config    : ${params.model_config}
+             Config Hash     : ${resolvedParamHash}
+             Image filepaths : ${params.img_dir}
+             ---
+             Cache directory : ${model_dir}
+             Work directory  : ${workDir}
+             Profile         : ${workflow.profile}
+             Revision        : ${revisionLabel()}
+             ---
+             Full Command    : ${workflow.commandLine}
+             ════════════════════════════════════════════════════
+             """.stripIndent()
+    checkRevision()
+
+    // Under the strict parser `workflow` is null inside these handlers, hence the alias
+    def run = workflow
+    run.onComplete {
+        def end_timestamp = new java.util.Date().format( 'yyyy-MM-dd HH:mm:ss' )
+        if ( run.success ) {
+            log.info """\
+                     ======================================================================
+                     AIoD finished SUCCESSFULLY at ${end_timestamp} after ${run.duration}
+                     ======================================================================
+                     """.stripIndent()
+        } else {
+            log.info """\
+                ======================================================================
+                AIoD finished WITH ERRORS at ${end_timestamp} after ${run.duration}
+                ======================================================================
+                """.stripIndent()
+        }
+    }
+    run.onError {
+        log.info "ERROR: AIoD stopped with the following message: ${run.errorMessage}"
+    }
+
     // Dynamically discover available models by scanning for run_<model>.py files
     def modelScriptsDir = file("${workflow.projectDir}/modules/models/resources/usr/bin")
     def availableModels = modelScriptsDir.listFiles()
@@ -180,13 +202,7 @@ workflow {
         params.model_config ?: '',
     )
 
-    // Parse each registry metadata JSON into a (name, location, type) tuple and
-    // call downloadArtifact once per artifact (if present)
-    def parseMeta = { label, meta_file ->
-        def m = new groovy.json.JsonSlurper().parse(meta_file)
-        tuple(label, m.name, m.location, m.type)
-    }
-
+    // Call downloadArtifact once per artifact (if present)
     // The label ('checkpoint', 'config', 'finetuning') is carried through as a
     // val so we can filter the mixed output channel downstream.
     downloadArtifact(
@@ -223,7 +239,7 @@ workflow {
         normalized_img_dir.splitCsv( header: true, quote: '\"' )
             | map{ row ->
                 // image_id is needed by preprocessImage's own output glob
-                meta = row.subMap("height", "width", "num_slices", "channels", "image_id")
+                def meta = row.subMap("height", "width", "num_slices", "channels", "image_id")
                 [
                     meta,
                     file(row.img_path),
@@ -279,7 +295,7 @@ workflow {
     img_ch = split_csv_rows
         | map{ row ->
             // Reminder: resolvedParamHash is unique per run, and prep_hash unique per preprocessing branch, and image_id obvs unique per image
-            meta = row.subMap("height", "width", "num_slices", "channels", "image_id", "prep_hash")
+            def meta = row.subMap("height", "width", "num_slices", "channels", "image_id", "prep_hash")
             [
                 row.img_path,
                 meta,
@@ -342,26 +358,4 @@ workflow {
     | set { mask_ch }
 
     combineStacks( mask_ch, params.postprocess, params.output_format.toLowerCase(), params.output_mask_type.toLowerCase(), resolvedParamHash )
-}
-
-// Useful output upon completion, one way or another
-workflow.onComplete {
-    def end_timestamp = new java.util.Date().format( 'yyyy-MM-dd HH:mm:ss' )
-    if ( workflow.success ) {
-        log.info """\
-                 ======================================================================
-                 AIoD finished SUCCESSFULLY at ${end_timestamp} after $workflow.duration
-                 ======================================================================
-                 """.stripIndent()
-    } else {
-        log.info """\
-            ======================================================================
-            AIoD finished WITH ERRORS at ${end_timestamp} after $workflow.duration
-            ======================================================================
-            """.stripIndent()
-    }
-}
-
-workflow.onError {
-    log.info "ERROR: AIoD stopped with the following message: ${workflow.errorMessage}"
 }
