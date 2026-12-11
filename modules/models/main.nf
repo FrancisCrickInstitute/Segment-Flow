@@ -189,16 +189,14 @@ process runModel {
 
 process combineStacks {
     conda "${moduleDir}/envs/conda_combine_stacks.yml"
-    // Add a minimum amount of memory, otherwise scale as a multiple of the input mask size
-    // Postprocessing builds the dense volume: masks are RLE-compressed, so multiply by
-    // buffer (10) then by average compression factor (1000).
-    // Without it, masks are combined one slice at a time. RAM needs allocating for
-    // the full (uncompressed/unpickled) output  RLE plus one z-layer of input substacks.
+    // Masks are combined one slice at a time and only the RLE is held: the output's
+    // (~3.5x its file size in RAM) plus one z-layer of input substacks. Postprocessing
+    // streams the same way, but holds a few int64 working planes (64 B per pixel
+    // is generous) and per-object tables.
     memory {
         def mask_bytes = masks*.size().sum()
-        def needed = postprocess
-            ? Math.max((5.GB).toBytes(), mask_bytes * 10000)
-            : Math.max((2.GB).toBytes(), mask_bytes * 20)
+        def plane_bytes = params.postprocess ? (meta.height as long) * (meta.width as long) * 64 : 0
+        def needed = Math.max((2.GB).toBytes(), mask_bytes * 20) + plane_bytes
         (needed * task.attempt) as MemoryUnit
     }
     // Give more base time if postprocessing

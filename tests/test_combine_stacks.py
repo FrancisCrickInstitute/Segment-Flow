@@ -125,6 +125,23 @@ def test_rle_tile_matches_decode(mask_type):
         np.testing.assert_array_equal(tile[i], expected[i])
 
 
+@pytest.mark.parametrize("mask_type", ["instance", "binary"])
+def test_rle_tile_compacts_counts(mask_type):
+    # Counts are held as uint32 arrays; decoding and labels equal the list form
+    arr = tile_content((4, 9, 11), mask_type, np.random.default_rng(5))
+    if mask_type == "binary":
+        arr = arr.astype(bool)
+    rle = aiod_rle.encode(arr, mask_type=mask_type, metadata={})
+    expected, _ = aiod_rle.decode(rle)
+    tile = cs.RLETile(rle)
+    held = tile._entries(tile.rle[:-1])
+    assert held and all(entry["counts"].dtype == np.uint32 for entry in held)
+    np.testing.assert_array_equal(tile.labels, np.unique(expected[expected > 0]).astype(int))
+    for i in range(arr.shape[0]):
+        np.testing.assert_array_equal(tile[i], expected[i])
+        assert tile.rle[i] is None
+
+
 def test_label_offsets():
     class Fake:
         def __init__(self, labels, dtype=cs.WORKING_DTYPE):
