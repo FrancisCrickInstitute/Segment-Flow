@@ -37,6 +37,9 @@ if __name__ == "__main__":
     # Parse the arguments
     parser = argparse.ArgumentParser(description="Preprocess an image")
     parser.add_argument("--img-path", required=True, type=str, help="Path to image")
+    parser.add_argument(
+        "--image-id", required=True, help="image_id of the image, as in the CSV"
+    )
     # NOTE: We require the params here, as this step will not be run if not
     parser.add_argument(
         "--preprocess-params", required=True, help="Preprocessing parameters YAML file"
@@ -47,13 +50,12 @@ if __name__ == "__main__":
     # Read image CSV, and filter only to the file for this process
     csv_path = Path(args.img_csv)
     df_img = read_img_csv(csv_path)
-    # Reconstruct full path and match with DF to only get the row for this image
-    df_img["img_path"] = df_img["img_path"].apply(lambda x: Path(x).name)
-    df_img = df_img.loc[df_img.img_path == args.img_path]
+    # Not by file name, which datasets with fixed-name entry points share
+    df_img = df_img.loc[df_img.image_id == args.image_id]
     if len(df_img) == 0:
-        raise ValueError(f"No matching image found in CSV for {args.img_path}")
+        raise ValueError(f"No matching image found in CSV for {args.image_id}")
     elif len(df_img) > 1:
-        raise ValueError(f"Multiple matching images found in CSV for {args.img_path}")
+        raise ValueError(f"Multiple matching images found in CSV for {args.image_id}")
     # Preprocess the image
     # TODO: Switch to return_dask, map over blocks, and check output as described at top
     # Load with explicit CZYX ordering so axis identity is preserved for all image types,
@@ -88,6 +90,9 @@ if __name__ == "__main__":
         # Embed image_id/prep_hash to use throughout for branching etc.
         df_new.loc[i, "image_id"] = image_id
         df_new.loc[i, "prep_hash"] = prep_hash
+        # Only into an existing column, as all CSVs merged later must share columns
+        if "dtype" in df_new.columns:
+            df_new.loc[i, "dtype"] = prep_image.dtype.name
         legend_lines.append(
             f"[{prep_hash}] {get_params_str(preprocess_dict, to_save=False)}"
         )
