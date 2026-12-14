@@ -125,12 +125,22 @@ def load_img(
     channels: int | None = None,
     num_slices: int | None = None,
     dim_order: str = DEFAULT_DIM_ORDER,
+    as_dask: bool = True,
     **kwargs,
-):
-    # TODO: Better to return Dask and index as needed?
+) -> np.ndarray:
+    """
+    Load one substack of an image as a numpy array.
+
+    as_dask=True (default) reads only the chunks that overlap the substack, instead
+    of the whole image. Chunks are one plane each (chunk_dims=["Y", "X"]) for readers
+    that support it; other readers use their own chunking.
+    as_dask=False reads the whole image, then slices it.
+    """
+    if as_dask:
+        kwargs.setdefault("chunk_dims", ["Y", "X"])
     # NOTE: here rbg converted to channels; napari treats rbg separately
     img = aiod_io.load_image_data(
-        fpath, dim_order=dim_order, rgb_as_channels=True, **kwargs
+        fpath, dim_order=dim_order, as_dask=as_dask, rgb_as_channels=True, **kwargs
     )
     # Extract the start and end indices in each dim
     start_x, end_x, start_y, end_y, start_z, end_z = idxs
@@ -146,7 +156,12 @@ def load_img(
         "Y": np.s_[start_y:end_y],
     }
     # Slice the image based on the given indices
-    return img[tuple(slices[dim] for dim in dim_order)]
+    substack = img[tuple(slices[dim] for dim in dim_order)]
+    if as_dask:
+        # Only now are the pixels read, and only from the overlapping chunks
+        substack = substack.compute()
+    # Always numpy: some readers' computed chunks are lazy array-likes, not ndarrays
+    return np.asarray(substack)
 
 
 def validate_dims(
