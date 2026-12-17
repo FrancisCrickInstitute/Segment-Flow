@@ -22,7 +22,12 @@ process computeImageIds {
 process preprocessImage {
     // Re-use the combine stacks conda env
     conda "${moduleDir}/envs/conda_combine_stacks.yml"
-    memory { (Math.max((10.GB).toBytes(), image_path.size() * 2) * task.attempt) as MemoryUnit }
+    // Sized from the CSV dims, as the file given can be a dataset's companion or a .zarr folder.
+    // The whole image is loaded: measured peaks reach 8 bytes per voxel (Downsample, uint8/uint16).
+    memory {
+        def voxels = [meta.channels, meta.num_slices, meta.height, meta.width].collect { d -> d as long }.inject(1L) { a, b -> a * b }
+        (Math.max((10.GB).toBytes(), voxels * 8) * task.attempt) as MemoryUnit
+    }
     time { 5.m * task.attempt }
 
     input:
@@ -41,6 +46,7 @@ process preprocessImage {
     echo '${groovy.json.JsonOutput.toJson(params.preprocess)}' > preprocess_params.json
     python ${moduleDir}/resources/usr/bin/preprocess_image.py \
     --img-path ${image_path} \
+    --image-id "${meta.image_id}" \
     --preprocess-params preprocess_params.json \
     --img-csv ${img_csv}
     """

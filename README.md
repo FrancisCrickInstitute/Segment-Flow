@@ -40,6 +40,8 @@ img_path,num_slices,height,width,channels
 /path/to/image.tiff,50,1024,1024,1
 ```
 
+An image stored as several files (e.g. a multi-file OME-TIFF, or a Bio-Formats dataset such as Operetta) takes one row, with `img_path` set to the dataset's entry point: its `.companion.ome` or other metadata file. An OME-Zarr takes one row with its `.zarr` folder. A row for any other file of a dataset is an error. All of a dataset's files must be readable from where the pipeline runs. Editing a dataset's other files does not invalidate `-resume` or napari's cached masks, the same as editing a single image file in place.
+
 Valid values for `--model`, `--model_type` and `--task` come from the [model registry](https://github.com/FrancisCrickInstitute/aiod_registry) and are listed in the docs under [Available Models](https://franciscrickinstitute.github.io/aiod_docs/sections/model_registry/models/). Everything else has a default.
 
 To get the arguments for the pipeline with a description for each, run the following command:
