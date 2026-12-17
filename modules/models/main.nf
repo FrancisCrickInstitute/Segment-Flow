@@ -23,10 +23,10 @@ process preprocessImage {
     // Re-use the combine stacks conda env
     conda "${moduleDir}/envs/conda_combine_stacks.yml"
     // Sized from the CSV dims, as the file given can be a dataset's companion or a .zarr folder.
-    // 4 bytes covers the float32 that preprocessing tends to produce, doubled for the output copy
+    // The whole image is loaded: measured peaks reach 8 bytes per voxel (Downsample, uint8/uint16).
     memory {
         def voxels = [meta.channels, meta.num_slices, meta.height, meta.width].collect { d -> d as long }.inject(1L) { a, b -> a * b }
-        (Math.max((10.GB).toBytes(), voxels * 4 * 2) * task.attempt) as MemoryUnit
+        (Math.max((10.GB).toBytes(), voxels * 8) * task.attempt) as MemoryUnit
     }
     time { 5.m * task.attempt }
 
